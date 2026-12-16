@@ -1,0 +1,65 @@
+name: jusnity-redirect-uri-lab
+
+# 127.0.0.1 の演習環境専用。値はすべて教材用のデモの値（本番・社内では使わない）。
+x-app-build: &app-build
+  context: ./app
+
+x-app-health: &app-health
+  interval: 2s
+  timeout: 3s
+  retries: 30
+
+services:
+  # 模擬 OAuth プロバイダー
+  idp:
+    build: *app-build
+    command: ["/usr/local/bin/idp"]
+    environment:
+      IDP_LISTEN: ":9000"
+      IDP_CLIENT_ID: lab-blog-client
+      IDP_CLIENT_SECRET: lab-demo-client-secret-change-me
+      IDP_CLIENT_REDIRECT: "http://127.0.0.1:${LAB_PORT:-26560}/oauth/demo/callback"
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9000/ready"]
+    ports:
+      - "127.0.0.1:${LAB_IDP_PORT:-26561}:9000"
+
+  # 許可された戻り先のホスト役（ブログのフロントエンド）
+  site:
+    build: *app-build
+    command: ["/usr/local/bin/site"]
+    environment:
+      SITE_LISTEN: ":8081"
+      SITE_ORIGIN: "http://127.0.0.1:${LAB_SITE_PORT:-26562}"
+      BLOG_PUBLIC_BASE: "http://127.0.0.1:${LAB_PORT:-26560}"
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/ready"]
+    ports:
+      - "127.0.0.1:${LAB_SITE_PORT:-26562}:8081"
+
+  # ブログ API（OAuth のクライアント・交換コードの発行と交換）
+  blog:
+    build: *app-build
+    command: ["/usr/local/bin/blog"]
+    environment:
+      BLOG_LISTEN: ":8080"
+      BLOG_PUBLIC_BASE: "http://127.0.0.1:${LAB_PORT:-26560}"
+      IDP_PUBLIC_BASE: "http://127.0.0.1:${LAB_IDP_PORT:-26561}"
+      IDP_INTERNAL_BASE: "http://idp:9000"
+      OAUTH_CLIENT_ID: lab-blog-client
+      OAUTH_CLIENT_SECRET: lab-demo-client-secret-change-me
+      STATE_SIGNING_KEY: lab-demo-state-signing-key-change-me
+      SITE_ORIGIN: "http://127.0.0.1:${LAB_SITE_PORT:-26562}"
+      ALLOWED_REDIRECTS: "http://127.0.0.1:${LAB_SITE_PORT:-26562}/auth,http://127.0.0.1:${LAB_SITE_PORT:-26562}/panel"
+    depends_on:
+      idp:
+        condition: service_healthy
+      site:
+        condition: service_healthy
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/ready"]
+    ports:
+      - "127.0.0.1:${LAB_PORT:-26560}:8080"
