@@ -3,6 +3,7 @@
 # 127.0.0.1 の演習環境専用。架空の利用者・架空のデータだけを使う。
 # 交換コードは、このスクリプト自身が始めたログインのものだけを扱い、他人のコードを得る処理は含めない。
 # 4つすべてが再現できたときだけ終了コード0。どれかが再現できなければ（修正済みなら）終了コード1。
+# 起動後の通信の失敗など、判定できなかった項目があれば遮断とは数えず、ERROR を表示して終了コード2。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -148,6 +149,13 @@ def run_login(redirect, hint="alice"):
 
 reproduced = []
 not_reproduced = []
+errors = []
+
+
+def err(msg):
+    """通信の失敗など、再現したかどうかを判定できなかった場合（遮断とは数えない）。"""
+    print(f"ERROR: {msg}")
+    errors.append(msg)
 
 
 def rep(layer, msg):
@@ -164,7 +172,9 @@ notice = SITE + "/notice"
 
 print("=== [1] Layer 2: login / bind entry accepts a non-allowlisted path and issues a signed state ===")
 attack = run_login(notice)
-if attack["issued"]:
+if attack["entry_status"] is None:
+    err(f"login entry with redirect_uri={notice}: no HTTP response (connection error)")
+elif attack["issued"]:
     rep("Layer 2 (login entry)", f"redirect_uri={notice} was accepted; HTTP {attack['entry_status']} to the provider with a signed state")
 else:
     nrep("Layer 2 (login entry)", f"redirect_uri={notice} was rejected at the entry (HTTP {attack['entry_status']}); no state was issued")
@@ -173,7 +183,7 @@ st, _, body = http("POST", BLOG + "/api/auth/login", body={"username": "carol", 
 tok = json.loads(body).get("accessToken") if st == 200 else None
 if not tok:
     print(f"ERROR: demo password login for carol failed (HTTP {st})", file=sys.stderr)
-    sys.exit(1)
+    sys.exit(2)
 st, _, body = http("POST", BLOG + "/api/oauth/demo/bind", {"Authorization": f"Bearer {tok}"}, {"redirect_uri": notice})
 bind_url = None
 if st == 200:
@@ -181,14 +191,20 @@ if st == 200:
         bind_url = json.loads(body).get("authorize_url")
     except ValueError:
         bind_url = None
-if bind_url and qparam(bind_url, "state"):
+if st is None:
+    err(f"bind entry with redirect_uri={notice}: no HTTP response (connection error)")
+elif bind_url and qparam(bind_url, "state"):
     rep("Layer 2 (bind entry)", f"bind with redirect_uri={notice} returned HTTP 200 and a signed state")
 else:
     nrep("Layer 2 (bind entry)", f"bind with redirect_uri={notice} was rejected (HTTP {st}); no state was issued")
 
 print("=== [2] Layer 1: callback compares only scheme and host, and lands the exchange code on any path ===")
 loc = attack.get("location") or ""
-if not attack["issued"]:
+if attack["entry_status"] is None:
+    err("the login entry gave no HTTP response, so the callback could not be checked")
+elif attack["issued"] and (attack.get("error") or attack.get("callback_status") is None):
+    err(f"callback step for {notice}: {attack.get('error') or 'no HTTP response (connection error)'}")
+elif not attack["issued"]:
     nrep("Layer 1 (callback)", "the entry rejected the path, so the callback could not be reached with it")
 elif attack.get("callback_status") in REDIRECTS and loc.startswith(notice) and qparam(loc, "code"):
     rep("Layer 1 (callback)", f"callback answered HTTP {attack['callback_status']} to {notice}?code=<one-time exchange code> (path was not compared)")
@@ -198,19 +214,38 @@ elif attack.get("callback_status") in REDIRECTS and loc.startswith(notice) and q
 else:
     nrep("Layer 1 (callback)", f"callback did not land the code on {notice} (HTTP {attack.get('callback_status')}, Location={loc[:80]!r})")
 
-print("=== [3] Layer 3: landing page has no Referrer-Policy: no-referrer and loads third-party resources ===")
+print("=== [3] Layer 3: landing page lacks Referrer-Policy: no-referrer or loads third-party resources ===")
 st, hd, page = http("GET", SITE + "/auth?code=demo-not-a-real-code")
-policy = (hd.get("Referrer-Policy") if hd is not None else None) or ""
+header = (hd.get("Referrer-Policy") if hd is not None else None) or ""
+
+
+def effective_policy(header_value, html):
+    """ヘッダーの最後の値を起点に、head の meta referrer が順に上書きした後の値（ブラウザの扱いと同じ順）。"""
+    toks = [t.strip().lower() for t in header_value.split(",") if t.strip()]
+    pol = toks[-1] if toks else ""
+    for tag in re.findall(r"(?is)<meta\b[^>]*>", (html or "").split("</head>", 1)[0]):
+        if re.search(r"""name\s*=\s*["']?referrer["']?""", tag, re.I):
+            m = re.search(r"""content\s*=\s*["']?\s*([a-z\-]+)""", tag, re.I)
+            if m:
+                pol = m.group(1).lower()
+    return pol
+
+
+policy = effective_policy(header, page)
 ext = sorted(set(re.findall(r'(?:src|href)="(https?://[^"/]+)', page or "")) - {SITE, BLOG})
-if st == 200 and policy.strip().lower() != "no-referrer" and ext:
-    rep("Layer 3 (landing page)", f"/auth returned Referrer-Policy={policy or '(none)'} and loads {ext}")
+if st is None:
+    err("/auth: no HTTP response (connection error)")
+elif st == 200 and (policy != "no-referrer" or ext):
+    rep("Layer 3 (landing page)", f"/auth has Referrer-Policy={policy or '(none)'} and loads {ext or 'nothing from other origins'} (either one is enough to leak the URL)")
 else:
     nrep("Layer 3 (landing page)", f"/auth returned HTTP {st}, Referrer-Policy={policy or '(none)'}, third-party origins={ext}")
 
 print("=== [4] Layer 4: exchange is not bound to the session that started the login ===")
 own = run_login(SITE + "/auth")
 code = qparam(own.get("location"), "code") if own.get("callback_status") in REDIRECTS else None
-if not code:
+if own.get("entry_status") is None or own.get("error") or (own.get("issued") and own.get("callback_status") is None):
+    err(f"normal login for the exchange check: {own.get('error') or 'no HTTP response (connection error)'}")
+elif not code:
     nrep("Layer 4 (exchange)", f"normal login did not return an exchange code (entry HTTP {own.get('entry_status')}, callback HTTP {own.get('callback_status')})")
 else:
     # このスクリプト自身が始めたログインのコードを、開始時の Cookie を持たない別のクライアントから交換する
@@ -221,12 +256,17 @@ else:
             got = json.loads(body).get("accessToken")
         except ValueError:
             got = None
-    if got:
+    if st is None:
+        err("exchange: no HTTP response (connection error)")
+    elif got:
         rep("Layer 4 (exchange)", f"a client without the starting session's cookies {sorted(own['browser'].jar) or '(none were set)'} exchanged the code (HTTP 200, tokens returned)")
     else:
         nrep("Layer 4 (exchange)", f"exchange without the starting session was refused (HTTP {st})")
 
 print("")
+if errors:
+    print(f"RESULT: ERROR - {len(errors)} check(s) could not be judged (not counted as blocked): {errors}")
+    sys.exit(2)
 if not_reproduced:
     print(f"RESULT: {len(not_reproduced)} of {len(reproduced) + len(not_reproduced)} checks were not reproduced (the defect is blocked): {not_reproduced}")
     sys.exit(1)
