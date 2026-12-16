@@ -1,4 +1,4 @@
-name: jusnity-redirect-uri-lab
+name: jusnity-redirect-uri-lab-main
 
 # 127.0.0.1 の演習環境専用。値はすべて教材用のデモの値（本番・社内では使わない）。
 x-app-build: &app-build

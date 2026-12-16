@@ -3,8 +3,10 @@
 # 外部からの HTTP だけで、次の2点を確かめる。
 #   ① 正常系：許可された到着ページへのログイン（交換コードの発行・交換・利用者の確認）と、
 #      ログイン済みの利用者のアカウント連携が壊れていないこと（連携の入口の認証も維持）
+#      到着ページ（/auth・/panel）そのものを取得し、200 の HTML で返ること、ログインの到着ページに
+#      交換の呼び出し（/api/auth/exchange）が残っていることを確かめる（ページのスクリプトは実行しない）
 #      ブラウザ役は、Cookie をブラウザと同じ規則（Path・Domain・Secure・SameSite・失効）で送り、
-#      到着ページからの交換をブラウザと同じ CORS の条件（プリフライトと資格情報つきの応答）で確かめる
+#      到着ページの交換の要求を、ブラウザと同じ CORS の条件（プリフライトと資格情報つきの応答）で再現して確かめる
 #   ② 代表攻撃：scripts/reproduce.sh で再現した「許可されたホストの許可されていないパスへ
 #      交換コードを付けて戻させる」操作が成立しないこと（入口とコールバックのどちらで止めてもよい）
 # 修正前の脆弱な構成では ② が成立するため、このスクリプトは失敗（非0終了）する。
@@ -62,8 +64,9 @@ fi
 echo "  ready"
 
 if python3 - <<'PY'
-import ipaddress, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+import ipaddress, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 
 BLOG, IDP, SITE = os.environ["BLOG_URL"], os.environ["IDP_URL"], os.environ["SITE_URL"]
 RUN_ID = os.environ["RUN_ID"]
@@ -92,7 +95,7 @@ def http(method, url, headers=None, body=None):
             return r.status, r.headers, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.headers, e.read().decode("utf-8", "replace")
-    except (urllib.error.URLError, OSError) as e:
+    except (urllib.error.URLError, OSError, HTTPException) as e:
         return None, None, f"connection error: {e}"
 
 
@@ -274,6 +277,58 @@ def exchange_from_landing(b, code, landing):
     return st, (as_json(body).get("accessToken") if st == 200 else None), None
 
 
+EXCHANGE_PATH = "/api/auth/exchange"
+
+
+def _scripts(html):
+    """HTML のコメントを除いた後の script 要素を (src 属性, 中身) の組で返す。"""
+    html = re.sub(r"(?s)<!--.*?-->", " ", html or "")
+    out = []
+    for m in re.finditer(r"(?is)<script\b([^>]*)>(.*?)</script\s*>", html):
+        src = re.search(r"""(?is)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", m.group(1))
+        out.append(((src.group(1) or src.group(2) or src.group(3) or "").strip() if src else None, m.group(2)))
+    return out
+
+
+def _mentions_exchange(js):
+    return EXCHANGE_PATH in (js or "").replace("\\/", "/")
+
+
+def exchange_call_on_page(page_url, html):
+    """到着ページのインラインのスクリプトか、site・ブログ API と同じオリジンから読み込むスクリプトに、
+    交換の呼び出し（/api/auth/exchange）が残っているか。外部のオリジンのスクリプトは取得しない。"""
+    for src, body in _scripts(html):
+        if src is None:
+            if _mentions_exchange(body):
+                return True
+            continue
+        url = urllib.parse.urljoin(page_url, src)
+        if _origin(url) not in (SITE, BLOG):
+            continue
+        st, _, js = http("GET", url)
+        if st == 200 and _mentions_exchange(js):
+            return True
+    return False
+
+
+def landing_page_ok(url, need_exchange):
+    """ブラウザが実際に開く到着ページ（交換コードや bound の付いた URL）を取得して確かめる。
+    スクリプトは実行しないので、CSP でインラインのスクリプトを止めた場合などは、ここでは分からない。"""
+    path = urllib.parse.urlsplit(url).path
+    st, hd, html = http("GET", url)
+    if st is None:
+        errors.append(f"landing page {path}: no HTTP response (connection error)")
+        return False
+    ctype = (hd.get("Content-Type") if hd is not None else "") or ""
+    if st != 200 or "text/html" not in ctype.lower():
+        ng(f"landing page {path} did not answer 200 text/html (HTTP {st}, Content-Type={ctype or '(none)'})")
+        return False
+    if need_exchange and not exchange_call_on_page(url, html):
+        ng(f"landing page {path} no longer calls {EXCHANGE_PATH} (neither inline nor from a same-origin script)")
+        return False
+    return True
+
+
 def qparam(url, key):
     v = urllib.parse.parse_qs(urllib.parse.urlsplit(url or "").query).get(key)
     return v[0] if v else None
@@ -333,13 +388,16 @@ def login_and_exchange(target, hint, want_user):
     if r.get("callback_status") not in REDIRECTS or not same_target(loc, target) or not code:
         ng(f"normal login to {target} did not land on that page with an exchange code (HTTP {r.get('callback_status')})")
         return None
+    if not landing_page_ok(loc, need_exchange=True):
+        return None
     st, tok, why = exchange_from_landing(r["browser"], code, target)
     if not tok:
         ng(f"the landing page of the browser that started the login could not exchange its code (HTTP {st}{', ' + why if why else ''})")
         return None
     st, _, body = http("GET", BLOG + "/api/me", {"Authorization": f"Bearer {tok}"})
     if st == 200 and as_json(body).get("username") == want_user:
-        ok(f"login as {hint} lands on {urllib.parse.urlsplit(target).path} with a code, the starting browser exchanges it, /api/me = {want_user}")
+        ok(f"login as {hint} lands on {urllib.parse.urlsplit(target).path} with a code (page 200 text/html, calls {EXCHANGE_PATH}), "
+           f"the starting browser exchanges it, /api/me = {want_user}")
     else:
         ng(f"token from the exchange did not identify {want_user} at /api/me (HTTP {st})")
     return tok
@@ -369,8 +427,9 @@ else:
         if "error" in r:
             errors.append(f"bind: {r['error']}")
         elif r.get("callback_status") in REDIRECTS and same_target(loc, panel_page) and qparam(loc, "bound") == "1":
-            ok("logged-in user binds a provider account and lands on /panel?bound=1")
-            login_and_exchange(auth_page, "dave", "carol")
+            if landing_page_ok(loc, need_exchange=False):
+                ok("logged-in user binds a provider account and lands on /panel?bound=1 (page 200 text/html)")
+                login_and_exchange(auth_page, "dave", "carol")
         else:
             ng(f"account binding did not land on /panel?bound=1 (HTTP {r.get('callback_status')})")
     # 連携の入口の認証：未ログイン・空の Bearer・誤ったトークン・ログアウト済みのトークンは 401 のまま

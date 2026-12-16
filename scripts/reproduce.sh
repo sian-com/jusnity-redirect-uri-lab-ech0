@@ -4,7 +4,7 @@
 # 交換コードは、このスクリプト自身が始めたログインのものだけを扱い、他人のコードを得る処理は含めない。
 # 4つすべてが再現できたときだけ終了コード0。どれかが再現できなければ（修正済みなら）終了コード1。
 # 判定できなかったとき（コマンドが無い・ポートがほかのサービスとぶつかっている・サービスが起動しない・
-# 起動後の通信の失敗など）は遮断とは数えず、ERROR を表示して終了コード2。
+# 起動後の通信の失敗・想定外の応答や例外など）は遮断とは数えず、ERROR を表示して終了コード2。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -58,10 +58,23 @@ fi
 echo "  ready"
 
 python3 - <<'PY'
-import json, os, re, sys, urllib.error, urllib.parse, urllib.request
+import json, os, re, sys, traceback, urllib.error, urllib.parse, urllib.request
+from http.client import HTTPException
 
 BLOG, IDP, SITE = os.environ["BLOG_URL"], os.environ["IDP_URL"], os.environ["SITE_URL"]
 REDIRECTS = (301, 302, 303, 307, 308)
+
+
+def _unexpected(exc_type, exc, tb):
+    """想定外の例外（応答の途中切れ・JSON でない応答など）は、遮断とも失敗とも数えず判定不能（終了コード2）にする。"""
+    traceback.print_exception(exc_type, exc, tb)
+    print(f"RESULT: ERROR - unexpected {exc_type.__name__} (not counted as blocked): {exc}")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(2)
+
+
+sys.excepthook = _unexpected
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -84,8 +97,29 @@ def http(method, url, headers=None, body=None):
             return r.status, r.headers, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.headers, e.read().decode("utf-8", "replace")
-    except (urllib.error.URLError, OSError) as e:
+    except (urllib.error.URLError, OSError, HTTPException) as e:
         return None, None, f"connection error: {e}"
+
+
+def foreign_refs(html, own):
+    """HTML（コメントを除く）の中の、own 以外のオリジンへの参照。引用符の種類・引用符なし・//host の形・srcset も拾う。"""
+    html = re.sub(r"(?s)<!--.*?-->", " ", html or "")
+    own_keys = {(urllib.parse.urlsplit(o).scheme, urllib.parse.urlsplit(o).hostname, urllib.parse.urlsplit(o).port) for o in own}
+    found = set()
+    for m in re.finditer(r"(?i)(?:https?:)?//([A-Za-z0-9.\-]+(?::\d+)?)", html):
+        text = m.group(0)
+        if text.startswith("//"):
+            prev = html[max(0, m.start() - 20):m.start()]
+            if not re.search(r"""(?i)(?:src|href|action|data|poster|ping|srcset)\s*=\s*["']?\s*$|url\(\s*["']?\s*$|,\s*$""", prev):
+                continue
+        u = urllib.parse.urlsplit(text if text.lower().startswith("http") else "http:" + text)
+        try:
+            port = u.port
+        except ValueError:
+            port = None
+        if (u.scheme or "http", u.hostname, port) not in own_keys:
+            found.add(f"{u.scheme or 'http'}://{u.netloc}")
+    return sorted(found)
 
 
 class Browser:
@@ -210,7 +244,7 @@ elif not attack["issued"]:
 elif attack.get("callback_status") in REDIRECTS and loc.startswith(notice) and qparam(loc, "code"):
     rep("Layer 1 (callback)", f"callback answered HTTP {attack['callback_status']} to {notice}?code=<one-time exchange code> (path was not compared)")
     st, _, page = http("GET", notice)
-    ext = sorted(set(re.findall(r'(?:src|href)="(https?://[^"/]+)', page or "")) - {SITE})
+    ext = foreign_refs(page, {SITE, BLOG})
     print(f"  note: {notice} loads resources from {ext} (fictional .invalid hosts; a browser would send the full URL as Referer)")
 else:
     nrep("Layer 1 (callback)", f"callback did not land the code on {notice} (HTTP {attack.get('callback_status')}, Location={loc[:80]!r})")
@@ -233,7 +267,7 @@ def effective_policy(header_value, html):
 
 
 policy = effective_policy(header, page)
-ext = sorted(set(re.findall(r'(?:src|href)="(https?://[^"/]+)', page or "")) - {SITE, BLOG})
+ext = foreign_refs(page, {SITE, BLOG})
 if st is None:
     err("/auth: no HTTP response (connection error)")
 elif st == 200 and (policy != "no-referrer" or ext):
