@@ -3,7 +3,8 @@
 # 127.0.0.1 の演習環境専用。架空の利用者・架空のデータだけを使う。
 # 交換コードは、このスクリプト自身が始めたログインのものだけを扱い、他人のコードを得る処理は含めない。
 # 4つすべてが再現できたときだけ終了コード0。どれかが再現できなければ（修正済みなら）終了コード1。
-# 起動後の通信の失敗など、判定できなかった項目があれば遮断とは数えず、ERROR を表示して終了コード2。
+# 判定できなかったとき（コマンドが無い・ポートがほかのサービスとぶつかっている・サービスが起動しない・
+# 起動後の通信の失敗など）は遮断とは数えず、ERROR を表示して終了コード2。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -15,7 +16,7 @@ export BLOG_URL IDP_URL SITE_URL
 for cmd in curl python3; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "ERROR: required command not found: ${cmd}" >&2
-    exit 1
+    exit 2
   fi
 done
 
@@ -42,7 +43,7 @@ for _ in $(seq 1 60); do
   s3="$(ready_state "$SITE_URL" jusnity-redirect-lab-site)"
   if [[ "$s1" == "other" || "$s2" == "other" || "$s3" == "other" ]]; then
     echo "ERROR: a port answered, but it is not this lab's service (another service on the port?). Set LAB_PORT / LAB_IDP_PORT / LAB_SITE_PORT or stop the other service." >&2
-    exit 1
+    exit 2
   fi
   if [[ "$s1" == "ready" && "$s2" == "ready" && "$s3" == "ready" ]]; then
     ready_ok=1
@@ -52,7 +53,7 @@ for _ in $(seq 1 60); do
 done
 if [[ "$ready_ok" -ne 1 ]]; then
   echo "ERROR: lab services are not ready. Run 'docker compose up -d --build' first." >&2
-  exit 1
+  exit 2
 fi
 echo "  ready"
 
